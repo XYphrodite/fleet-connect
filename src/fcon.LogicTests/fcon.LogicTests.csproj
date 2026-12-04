@@ -26,11 +26,14 @@
     <Compile Include="../fcon/Models.cs" />
     <Compile Include="../fcon/Util.cs" />
     <Compile Include="../fcon/CsvStore.cs" />
+    <Compile Include="../fcon/ShareStore.cs" />
+    <Compile Include="../fcon/SmbClient.cs" />
     <Compile Include="../fcon/Tailnet.cs" />
     <Compile Include="../fcon/Render.cs" />
     <Compile Include="../fcon/Picker.cs" />
     <Compile Include="../fcon/Connect.cs" />
     <Compile Include="../fcon/CmdMisc.cs" />
+    <Compile Include="../fcon/CmdShares.cs" />
     <Compile Include="../fcon/CmdSyncImport.cs" />
     <Compile Include="../fcon/FleetUpdate.cs" />
     <Compile Include="../fcon/Program.cs" />

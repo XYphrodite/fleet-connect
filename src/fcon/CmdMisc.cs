@@ -59,8 +59,12 @@ local OpenSSH client and whatever ~/.ssh/config already says about that host.
     fcon list             print the list and exit
     fcon add              add a new machine to the list
     fcon add gpu host     add with positional args (see help)
-    fcon sync             push pcs.csv to remote machines
+    fcon sync             push pcs.csv (and shares.csv if present) to remote machines
     fcon sync mks68 xeon  push to selected machines
+    fcon shares           list SMB shares and live mount status (see fcon shares --help)
+    fcon shares mount     mount all configured SMB shares (auto-handles 1219 / busy drives)
+    fcon shares unmount   unmount configured SMB shares
+    fcon shares add       add an SMB share to shares.csv
     fcon import           merge the tailnet into the list
     fcon setup            enable RDP/SSH on this machine (requires admin)
     fcon update           update fcon from GitHub (progress bar + status)
@@ -77,7 +81,7 @@ TUI shortcuts:
     F1 / Q / Esc          toggle help / quit
 
 The list lives in %LOCALAPPDATA%\fleet-connect\pcs.csv unless $env:FLEET_CONNECT_CSV
-names another file. Its columns are
+names another file (SMB shares live alongside it in shares.csv / $env:FLEET_CONNECT_SHARES_CSV). Its columns are
 
     Name      short name, what you type after `fcon`
     Host      address or DNS name, put into the command as it stands

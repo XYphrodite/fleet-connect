@@ -67,10 +67,55 @@ static class Util
         psi.RedirectStandardError = true;
         psi.CreateNoWindow = true;
         using var proc = Process.Start(psi);
+        var errTask = proc.StandardError.ReadToEndAsync();
         string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
+        string stderr = errTask.GetAwaiter().GetResult();
         proc.WaitForExit();
         return new Captured { ExitCode = proc.ExitCode, StdOut = stdout, StdErr = stderr };
+    }
+
+    // Runs a program with structured arguments (no shell metacharacter
+    // parsing for native executables) and optionally closes stdin immediately
+    // so tools like net.exe cannot hang waiting for interactive prompts.
+    public static Captured RunCaptureArgs(string exe, IReadOnlyList<string> argv, bool closeStdin = true)
+    {
+        ProcessStartInfo psi;
+        if (OperatingSystem.IsWindows() &&
+            (exe.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
+             exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)))
+        {
+            string joined = string.Join(" ", argv.Select(QuoteForCmd));
+            string inner = "\"" + exe + "\"" + (joined.Length > 0 ? " " + joined : "");
+            psi = new ProcessStartInfo("cmd.exe", "/c \"" + inner + "\"");
+        }
+        else
+        {
+            psi = new ProcessStartInfo(exe);
+            foreach (string arg in argv)
+                psi.ArgumentList.Add(arg);
+        }
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.RedirectStandardInput = closeStdin;
+        psi.CreateNoWindow = true;
+        using var proc = Process.Start(psi);
+        if (closeStdin)
+            proc.StandardInput.Close();
+        var errTask = proc.StandardError.ReadToEndAsync();
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = errTask.GetAwaiter().GetResult();
+        proc.WaitForExit();
+        return new Captured { ExitCode = proc.ExitCode, StdOut = stdout, StdErr = stderr };
+    }
+
+    static string QuoteForCmd(string s)
+    {
+        if (string.IsNullOrEmpty(s))
+            return "\"\"";
+        if (s.IndexOfAny(new[] { ' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')' }) < 0)
+            return s;
+        return "\"" + s.Replace("\"", "\"\"") + "\"";
     }
 
     // Batch files are not directly executable: shells run them through

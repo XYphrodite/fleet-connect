@@ -13,6 +13,8 @@ static class LogicTests
     static string csv;
     static string fakeBin;
     static string savedCsv;
+    static string savedSharesCsv;
+    static string savedSmbPass;
     static string savedPath;
     static string savedHome;
     static string savedProfile;
@@ -43,6 +45,9 @@ static class LogicTests
             TestTuiWindowAndForm();
             TestTuiDashboardHeadless();
             TestFleetSelfUpdate();
+            TestShareStoreAndModes();
+            TestSmbParsingAndAllocation();
+            TestSmbMountAndUnmountFlows();
         }
         catch (Exception ex)
         {
@@ -89,10 +94,14 @@ static class LogicTests
             catch { }
         }
         savedCsv = Environment.GetEnvironmentVariable("FLEET_CONNECT_CSV");
+        savedSharesCsv = Environment.GetEnvironmentVariable("FLEET_CONNECT_SHARES_CSV");
+        savedSmbPass = Environment.GetEnvironmentVariable("FLEET_CONNECT_SMB_PASS");
         savedPath = Environment.GetEnvironmentVariable("PATH");
         savedHome = Environment.GetEnvironmentVariable("HOME");
         savedProfile = Environment.GetEnvironmentVariable("USERPROFILE");
         Environment.SetEnvironmentVariable("FLEET_CONNECT_CSV", csv);
+        Environment.SetEnvironmentVariable("FLEET_CONNECT_SHARES_CSV", null);
+        Environment.SetEnvironmentVariable("FLEET_CONNECT_SMB_PASS", null);
         // Hermetic PATH: the sandbox double must shadow any real ssh.exe
         // (stock Windows carries one in System32\OpenSSH, dev boxes add
         // more). Keep only what the tests need: the fake bin plus the OS
@@ -119,7 +128,10 @@ static class LogicTests
 
     static void Teardown()
     {
+        SmbClient.ResetTestHooks();
         Environment.SetEnvironmentVariable("FLEET_CONNECT_CSV", savedCsv);
+        Environment.SetEnvironmentVariable("FLEET_CONNECT_SHARES_CSV", savedSharesCsv);
+        Environment.SetEnvironmentVariable("FLEET_CONNECT_SMB_PASS", savedSmbPass);
         Environment.SetEnvironmentVariable("PATH", savedPath);
         Environment.SetEnvironmentVariable("HOME", savedHome);
         Environment.SetEnvironmentVariable("USERPROFILE", savedProfile);
@@ -324,19 +336,28 @@ static class LogicTests
 
     static void TestSyncDryRun()
     {
-        SeedCsv();
-        string output = CaptureOut(
-            () => CmdSyncImport.InvokeSync(new List<string> { "--dry-run" }), out int code);
-        Check(code == 0, "sync dry-run exits 0");
-        Check(output.Contains("dry-run") && output.Contains("xeon"), "dry-run lists targets");
-        Check(output.Contains("not in ~/.ssh/config"), "dry-run warns about missing local alias");
-        Check(output.Contains("Synced 2 host(s)"), "dry-run counts both targets");
-        Check(CmdSyncImport.InvokeSync(new List<string> { "--dry-run", "nope" }) == 1,
-            "sync unknown target exits 1");
-        File.WriteAllText(csv, "Name,Host,Protocol,User,SshAlias,Port,Note\n" +
-            "x1,10.0.0.1\nx2,10.0.0.2\n");
-        Check(CmdSyncImport.InvokeSync(new List<string> { "--dry-run", "x" }) == 1,
-            "sync ambiguous prefix exits 1");
+        bool prevNoTailscale = Tailnet.TestNoTailscale;
+        Tailnet.TestNoTailscale = true;
+        try
+        {
+            SeedCsv();
+            string output = CaptureOut(
+                () => CmdSyncImport.InvokeSync(new List<string> { "--dry-run" }), out int code);
+            Check(code == 0, "sync dry-run exits 0");
+            Check(output.Contains("dry-run") && output.Contains("xeon"), "dry-run lists targets");
+            Check(output.Contains("not in ~/.ssh/config"), "dry-run warns about missing local alias");
+            Check(output.Contains("Synced 2 host(s)"), "dry-run counts both targets");
+            Check(CmdSyncImport.InvokeSync(new List<string> { "--dry-run", "nope" }) == 1,
+                "sync unknown target exits 1");
+            File.WriteAllText(csv, "Name,Host,Protocol,User,SshAlias,Port,Note\n" +
+                "x1,10.0.0.1\nx2,10.0.0.2\n");
+            Check(CmdSyncImport.InvokeSync(new List<string> { "--dry-run", "x" }) == 1,
+                "sync ambiguous prefix exits 1");
+        }
+        finally
+        {
+            Tailnet.TestNoTailscale = prevNoTailscale;
+        }
     }
 
     static void TestImportNoTailscale()
@@ -583,5 +604,282 @@ static class LogicTests
         Check(FleetUpdate.ResolveRequestedTag("latest") == null &&
               FleetUpdate.ResolveRequestedTag("v1.1.1") == "v1.1.1",
             "self-update tag resolver maps latest->null and keeps pinned tag");
+    }
+
+    static void TestShareStoreAndModes()
+    {
+        Check(ShareModes.Parse("ro") == ShareMode.Ro &&
+              ShareModes.Parse("read-only") == ShareMode.Ro &&
+              ShareModes.Parse("rw") == ShareMode.Rw &&
+              ShareModes.Parse("write") == ShareMode.Rw &&
+              ShareModes.Parse("") == ShareMode.Ro,
+            "share modes parse ro/rw variants");
+
+        bool badMode = false;
+        try { ShareModes.Parse("admin"); } catch { badMode = true; }
+        Check(badMode, "invalid share mode throws");
+
+        Check(ShareStore.TryParseUnc(@"\\xeon\Media", out string s1, out string sh1) &&
+              s1 == "xeon" && sh1 == "Media",
+            "TryParseUnc parses backslash UNC");
+        Check(ShareStore.TryParseUnc("//100.1.2.3/Work/", out string s2, out string sh2) &&
+              s2 == "100.1.2.3" && sh2 == "Work",
+            "TryParseUnc parses forward-slash UNC");
+        Check(!ShareStore.TryParseUnc(@"\\onlyhost", out _, out _),
+            "TryParseUnc rejects UNC without share name");
+
+        Check(ShareStore.NormalizeDrive("m") == "M:" &&
+              ShareStore.NormalizeDrive("M:") == "M:" &&
+              ShareStore.NormalizeDrive("m:\\") == "M:" &&
+              ShareStore.NormalizeDrive("") == "",
+            "NormalizeDrive normalizes single letters and colons");
+
+        bool badDrive = false;
+        try { ShareStore.NormalizeDrive("MM:"); } catch { badDrive = true; }
+        Check(badDrive, "NormalizeDrive rejects multi-letter drive");
+
+        SeedCsv();
+        var pcs = CsvStore.ReadPcList(_ => { });
+        Check(ShareStore.ResolveServerHost("xeon", pcs) == "desktop-ib88isg.tail08a9a5.ts.net",
+            "ResolveServerHost resolves machine alias from pcs.csv");
+        Check(ShareStore.ResolveServerHost("10.0.0.9", pcs) == "10.0.0.9",
+            "ResolveServerHost keeps direct IP/host as-is");
+
+        string sharesFile = Path.Combine(root, "shares.csv");
+        Check(string.Equals(ShareStore.GetSharesPath(), sharesFile, StringComparison.OrdinalIgnoreCase),
+            "shares.csv defaults alongside pcs.csv");
+
+        ShareStore.WriteShareList(new List<ShareModel>
+        {
+            new ShareModel { Name = "media", Server = "xeon", Share = "Media", Drive = "M:", User = "smbuser", Mode = ShareMode.Ro, Note = "films, music" },
+            new ShareModel { Name = "work", Server = "10.0.0.9", Share = "Work", Drive = "", User = "", Mode = ShareMode.Rw, Note = "" },
+        });
+        var loaded = ShareStore.ReadShareList(_ => { });
+        Check(loaded.Count == 2 &&
+              loaded[0].Name == "media" && loaded[0].Drive == "M:" && loaded[0].Mode == ShareMode.Ro && loaded[0].Note == "films, music" &&
+              loaded[1].Name == "work" && loaded[1].Drive == "" && loaded[1].Mode == ShareMode.Rw,
+            "shares.csv round-trips with commas and modes");
+
+        // Second write creates .bak and bad mode row falls back to ro without hiding good rows.
+        File.WriteAllText(sharesFile,
+            "Name,Server,Share,Drive,User,Mode,Note\n" +
+            "broken,xeon,Broken,ZZ,u,bogus,bad\n" +
+            "ok,xeon,Media,M:,u,RW,good\n");
+        var warnings = new List<string>();
+        var tolerant = ShareStore.ReadShareList(w => warnings.Add(w));
+        Check(tolerant.Count == 2 && tolerant[0].Drive == "" && tolerant[0].Mode == ShareMode.Ro &&
+              tolerant[1].Mode == ShareMode.Rw && warnings.Count >= 2,
+            "bad drive/mode in shares.csv warns and falls back cleanly");
+        File.Delete(sharesFile);
+    }
+
+    static void TestSmbParsingAndAllocation()
+    {
+        string enNetUse =
+            "New connections will be remembered.\r\n\r\n" +
+            "Status       Local     Remote                    Network\r\n" +
+            "-------------------------------------------------------------------------------\r\n" +
+            "OK           M:        \\\\desktop-ib88isg.tail08a9a5.ts.net\\Media\r\n" +
+            "                                                Microsoft Windows Network\r\n" +
+            "Disconnected W:        \\\\10.0.0.9\\Work           Microsoft Windows Network\r\n" +
+            "OK                     \\\\desktop-ib88isg.tail08a9a5.ts.net\\IPC$\r\n" +
+            "                                                Microsoft Windows Network\r\n" +
+            "The command completed successfully.\r\n";
+        var enEntries = SmbClient.ParseNetUseOutput(enNetUse);
+        Check(enEntries.Count == 3 &&
+              enEntries[0].Drive == "M:" && enEntries[0].Remote == @"\\desktop-ib88isg.tail08a9a5.ts.net\Media" && enEntries[0].Healthy &&
+              enEntries[1].Drive == "W:" && enEntries[1].Remote == @"\\10.0.0.9\Work" && !enEntries[1].Healthy &&
+              enEntries[2].Drive == "" && enEntries[2].Remote == @"\\desktop-ib88isg.tail08a9a5.ts.net\IPC$",
+            "ParseNetUseOutput parses English OK, Disconnected, wrapped lines, and IPC$");
+
+        string ruNetUse =
+            "Новые подключения будут запомнены.\r\n\r\n" +
+            "Статус       Локальный Удаленный                 Сеть\r\n" +
+            "-------------------------------------------------------------------------------\r\n" +
+            "ОК           Z:        \\\\xeon\\Repos              Сеть Microsoft Windows\r\n" +
+            "Отключен     Y:        \\\\xeon\\Archive            Сеть Microsoft Windows\r\n" +
+            "Команда выполнена успешно.\r\n";
+        var ruEntries = SmbClient.ParseNetUseOutput(ruNetUse);
+        Check(ruEntries.Count == 2 &&
+              ruEntries[0].Drive == "Z:" && ruEntries[0].Remote == @"\\xeon\Repos" && ruEntries[0].Healthy &&
+              ruEntries[1].Drive == "Y:" && ruEntries[1].Remote == @"\\xeon\Archive" && !ruEntries[1].Healthy,
+            "ParseNetUseOutput parses Russian ОК (Cyrillic) and Отключен");
+
+        string cmdkeyEn =
+            "Currently stored credentials:\n\n" +
+            "    Target: Domain:target=desktop-ib88isg.tail08a9a5.ts.net\n" +
+            "    Type: Domain Password\n" +
+            "    User: DESKTOP-IB88ISG\\smbuser\n\n";
+        Check(SmbClient.ParseCmdkeyHasTarget(cmdkeyEn, "desktop-ib88isg.tail08a9a5.ts.net", "smbuser") &&
+              !SmbClient.ParseCmdkeyHasTarget(cmdkeyEn, "desktop-ib88isg.tail08a9a5.ts.net", "other"),
+            "ParseCmdkeyHasTarget matches English Domain:target and domain-qualified user");
+
+        string cmdkeyRu =
+            "Текущие сохраненные учетные данные:\n\n" +
+            "    Конечный объект: Domain:target=100.119.48.15\n" +
+            "    Тип: Пароль домена\n" +
+            "    Пользователь: smbuser\n\n";
+        Check(SmbClient.ParseCmdkeyHasTarget(cmdkeyRu, "100.119.48.15", "smbuser"),
+            "ParseCmdkeyHasTarget matches Russian cmdkey output");
+
+        Check(SmbClient.IsError1219(new Captured { ExitCode = 2, StdErr = "System error 1219 has occurred." }) &&
+              SmbClient.IsError1219(new Captured { ExitCode = 2, StdErr = "Системная ошибка 1219." }),
+            "IsError1219 detects English and Russian error 1219");
+
+        Check(SmbClient.IsAuthError(new Captured { ExitCode = 2, StdErr = "System error 1326 has occurred." }) &&
+              SmbClient.IsAuthError(new Captured { ExitCode = 2, StdErr = "Системная ошибка 86." }),
+            "IsAuthError detects Windows auth errors");
+
+        var busy = new HashSet<char> { 'C', 'D', 'M', 'Z' };
+        string pickedFree = SmbClient.PickDriveLetter("W:", busy, strictDrive: false, out bool fell1, out _);
+        Check(pickedFree == "W:" && !fell1, "PickDriveLetter keeps preferred drive when free");
+
+        string pickedFallback = SmbClient.PickDriveLetter("M:", busy, strictDrive: false, out bool fell2, out _);
+        Check(pickedFallback == "Y:" && fell2, "PickDriveLetter falls back from busy M: to highest free Y:");
+
+        string pickedStrict = SmbClient.PickDriveLetter("M:", busy, strictDrive: true, out _, out string strictErr);
+        Check(pickedStrict == null && strictErr.Contains("M:"), "PickDriveLetter fails on busy drive with --strict-drive");
+    }
+
+    static void TestSmbMountAndUnmountFlows()
+    {
+        SeedCsv();
+        string sharesFile = Path.Combine(root, "shares.csv");
+        if (File.Exists(sharesFile)) File.Delete(sharesFile);
+
+        try
+        {
+            // CLI routing: help, add (positional + UNC), duplicate rejection, list, path, sync dry-run.
+            Check(Program.Run(new[] { "shares", "--help" }) == 0, "routing 'shares --help' exits 0");
+            Check(Program.Run(new[] { "shares", "mount", "--help" }) == 0, "routing 'shares mount --help' exits 0");
+
+            string addOut = CaptureOut(() => Program.Run(new[] { "shares", "add", "media", "xeon", "Media", "M:", "ro", "--user", "smbuser" }), out int addCode);
+            Check(addCode == 0 && addOut.Contains("media"), "shares add positional exits 0");
+            Check(Program.Run(new[] { "shares", "add", "media", "xeon", "Media" }) == 1, "duplicate shares add exits 1");
+            Check(Program.Run(new[] { "shares", "add", "work", @"\\xeon\Work", "W:", "rw", "--user", "smbuser" }) == 0, "shares add UNC syntax exits 0");
+
+            string pathOut = CaptureOut(() => Program.Run(new[] { "shares", "path" }), out int pathCode);
+            Check(pathCode == 0 && pathOut.Trim().EndsWith("shares.csv", StringComparison.OrdinalIgnoreCase), "shares path prints shares.csv");
+
+            // Sync --dry-run notices shares.csv when present, and --no-shares skips it.
+            string syncWithShares = CaptureOut(() => Program.Run(new[] { "sync", "--dry-run" }), out int syncCode1);
+            Check(syncCode1 == 0 && syncWithShares.Contains("shares.csv"), "sync --dry-run includes shares.csv when present");
+            string syncNoShares = CaptureOut(() => Program.Run(new[] { "sync", "--dry-run", "--no-shares" }), out int syncCode2);
+            Check(syncCode2 == 0 && !syncNoShares.Contains("shares.csv"), "sync --dry-run --no-shares skips shares.csv");
+
+            // Mocked mount flow: port 445 closed -> fast fail without calling net.exe.
+            var toolCalls = new List<string>();
+            SmbClient.PortProbeOverride = (_, _, _) => false;
+            SmbClient.SystemDrivesOverride = () => new HashSet<char> { 'C' };
+            SmbClient.RunToolOverride = (exe, argv) =>
+            {
+                toolCalls.Add(exe + " " + string.Join(" ", argv));
+                if (exe == "net.exe" && argv.Count == 1 && argv[0] == "use")
+                    return new Captured { ExitCode = 0, StdOut = "" };
+                return new Captured { ExitCode = 0 };
+            };
+
+            string closedOut = CaptureOut(() => Program.Run(new[] { "shares", "mount", "media" }), out int closedCode);
+            Check(closedCode == 1 && closedOut.Contains("port 445 unreachable") &&
+                  !toolCalls.Any(c => c.Contains("\\\\")),
+                "port 445 unreachable fails fast without running net use mount");
+
+            // Mocked mount flow: busy drive M: -> fallback to Z:, error 1219 -> resets sessions + retries,
+            // password prompted once for both shares on xeon, saved via cmdkey, and never leaked.
+            toolCalls.Clear();
+            int promptCount = 0;
+            bool trigger1219Once = true;
+            var activeLines = new List<string>
+            {
+                "OK           M:        \\\\other-server\\Other        Microsoft Windows Network",
+                "OK           X:        \\\\desktop-ib88isg.tail08a9a5.ts.net\\OldShare   Microsoft Windows Network",
+            };
+            var savedCreds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            SmbClient.PortProbeOverride = (_, _, _) => true;
+            SmbClient.SystemDrivesOverride = () => new HashSet<char> { 'C', 'M' };
+            SmbClient.PasswordPromptOverride = (u, h) =>
+            {
+                promptCount++;
+                return "SuperSecret!123";
+            };
+            SmbClient.RunToolOverride = (exe, argv) =>
+            {
+                toolCalls.Add(exe + " " + string.Join(" ", argv));
+                if (exe == "cmdkey.exe")
+                {
+                    if (argv.Count == 1 && argv[0] == "/list")
+                        return new Captured { ExitCode = 0, StdOut = "" };
+                    if (argv.Count > 0 && argv[0].StartsWith("/add:"))
+                    {
+                        savedCreds.Add(argv[0].Substring(5));
+                        return new Captured { ExitCode = 0 };
+                    }
+                    if (argv.Count > 0 && argv[0].StartsWith("/delete:"))
+                    {
+                        savedCreds.Remove(argv[0].Substring(8));
+                        return new Captured { ExitCode = 0 };
+                    }
+                }
+                if (exe == "net.exe")
+                {
+                    if (argv.Count == 1 && argv[0] == "use")
+                        return new Captured { ExitCode = 0, StdOut = string.Join("\r\n", activeLines) };
+                    if (argv.Count >= 3 && argv[0] == "use" && argv.Contains("/delete"))
+                    {
+                        string tgt = argv[1];
+                        activeLines.RemoveAll(l => l.Contains(tgt, StringComparison.OrdinalIgnoreCase));
+                        return new Captured { ExitCode = 0 };
+                    }
+                    if (argv.Count >= 3 && argv[0] == "use")
+                    {
+                        if (trigger1219Once)
+                        {
+                            trigger1219Once = false;
+                            return new Captured { ExitCode = 2, StdErr = "System error 1219 has occurred.\nMultiple connections to a server." };
+                        }
+                        activeLines.Add("OK           " + argv[1] + "        " + argv[2] + "        Microsoft Windows Network");
+                        return new Captured { ExitCode = 0 };
+                    }
+                }
+                return new Captured { ExitCode = 0 };
+            };
+
+            string mountOut = CaptureOut(() => Program.Run(new[] { "shares", "mount" }), out int mountCode);
+            Check(mountCode == 0, "shares mount all exits 0 after 1219 reset + fallback");
+            Check(mountOut.Contains("M: busy -> using Z:") && mountOut.Contains("error 1219"),
+                "mount reports busy drive fallback and 1219 session reset");
+            Check(!mountOut.Contains("SuperSecret!123"), "mount output never leaks password");
+            Check(promptCount == 1, "password prompted only once across multiple shares on same server");
+            Check(savedCreds.Contains("desktop-ib88isg.tail08a9a5.ts.net"), "cmdkey saved credential for resolved host");
+            Check(toolCalls.Any(c => c.Contains(@"\\desktop-ib88isg.tail08a9a5.ts.net\IPC$") && c.Contains("/delete")),
+                "error 1219 reset flushed IPC$ session");
+
+            // Listing now shows mounted status `*` and actual drive Z: (M:).
+            string listOut = CaptureOut(() => Program.Run(new[] { "shares", "list" }), out int listCode);
+            Check(listCode == 0 && listOut.Contains("* media") && listOut.Contains("Z: (M:)"),
+                "shares list shows mounted status and fallback drive");
+
+            // Mounting again without --force detects already mounted.
+            string remountOut = CaptureOut(() => Program.Run(new[] { "shares", "mount", "media" }), out int remountCode);
+            Check(remountCode == 0 && remountOut.Contains("already mounted"),
+                "mount skips already-mounted healthy share");
+
+            // Unmount --all --forget unmounts shares and deletes cmdkey credential.
+            string umountOut = CaptureOut(() => Program.Run(new[] { "shares", "unmount", "--all", "--forget" }), out int umountCode);
+            Check(umountCode == 0 && umountOut.Contains("unmounted") && savedCreds.Count == 0,
+                "shares unmount --all --forget unmounts shares and clears cmdkey");
+
+            // Remove share.
+            Check(Program.Run(new[] { "shares", "rm", "media" }) == 0 &&
+                  ShareStore.ReadShareList().Count == 1,
+                "shares rm removes entry from shares.csv");
+        }
+        finally
+        {
+            SmbClient.ResetTestHooks();
+            if (File.Exists(sharesFile)) File.Delete(sharesFile);
+            if (File.Exists(sharesFile + ".bak")) File.Delete(sharesFile + ".bak");
+        }
     }
 }

@@ -73,7 +73,8 @@ SSH по-прежнему идёт через системный `ssh.exe` с н
 | `fcon gpu ssh` | к ней же, но по SSH |
 | `fcon list` | напечатать список и выйти |
 | `fcon add` | добавить машину из CLI (`fcon add <name> <host> [rdp\|ssh]`) |
-| `fcon sync` | разослать `pcs.csv` на удалённые машины по SSH/SCP |
+| `fcon sync` | разослать `pcs.csv` (и `shares.csv`, если есть) на удалённые машины по SSH/SCP |
+| `fcon shares` | список SMB-шар и статус монтирования (`add`, `rm`, `mount`, `unmount`, `edit`, `path`) |
 | `fcon import` | подтянуть машины из тейлнета (спросит подтверждение) |
 | `fcon update` | обновить `fcon.exe` из GitHub Releases |
 | `fcon edit` | открыть CSV в блокноте |
@@ -136,6 +137,39 @@ nuc,100.100.10.14,Ssh,root,,2222,в гараже
 - **SSH.** Идёт через ваш обычный `ssh.exe`, то есть через `~/.ssh/config` со всеми ключами.
   Заполненный `SshAlias` используется целиком: `ssh home` — и ни логин, ни порт из CSV к
   нему не приписываются, потому что в конфиге они уже есть и спорить с ним нечему.
+- **SMB-шары.** Пароли никогда не хранятся в `shares.csv` и коде: при первом `mount`
+  пароль запрашивается скрыто (либо берётся из `--pass` / `FLEET_CONNECT_SMB_PASS`) и
+  сохраняется в Windows Credential Manager (`cmdkey`), если не передан `--no-save`.
+
+## SMB-шары (`fcon shares`)
+
+Список шар хранится рядом с `pcs.csv` в `%LOCALAPPDATA%\fleet-connect\shares.csv`
+(переопределяется переменной `FLEET_CONNECT_SHARES_CSV`) и автоматически рассылается на
+остальные ПК через `fcon sync` (пропустить можно флагом `--no-shares`).
+
+```csv
+Name,Server,Share,Drive,User,Mode,Note
+media,xeon,Media,M:,smbuser,RO,Фильмы и музыка
+work,xeon,Work,W:,smbuser,RW,Рабочие файлы
+```
+
+Колонка `Server` может быть коротким именем машины из `pcs.csv` (например `xeon` —
+адрес подставится автоматически) или прямым хостом/IP.
+
+```powershell
+fcon shares                                        # список шар и живой статус (* / ! / .)
+fcon shares add media xeon Media M: ro --user smb  # добавить шару (или \\xeon\Media)
+fcon shares mount                                  # смонтировать все шары
+fcon shares mount media --drive Y: --force         # перемонтировать конкретную шару
+fcon shares mount --dry-run                        # проверить порт 445 и подбор букв
+fcon shares unmount media                          # отключить шару (или по букве M:)
+fcon shares unmount --all --forget                 # отключить все и удалить пароли из cmdkey
+```
+
+При монтировании `fcon` автоматически:
+- проверяет доступность TCP-порта `445` до вызова `net use`, чтобы не ждать 20+ секунд на офлайн-хосте;
+- подбирает свободную букву (`Z:`..`D:`), если желаемая занята (флаг `--strict-drive` отключает фолбэк);
+- при конфликте сессий Windows (**ошибка 1219**) сбрасывает старые подключения и `IPC$` на целевом сервере и повторяет монтирование.
 
 ## Импорт из Tailscale
 

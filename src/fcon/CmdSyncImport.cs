@@ -23,15 +23,17 @@ static class CmdSyncImport
         if (syncArgs.Count == 1 && Util.IsHelpCI(syncArgs[0]))
         {
             Console.WriteLine();
-            Render.Paint("  fcon sync - push pcs.csv to remote machines", ConsoleColor.Cyan);
+            Render.Paint("  fcon sync - push pcs.csv (and shares.csv if present) to remote machines", ConsoleColor.Cyan);
             Console.WriteLine();
             Console.WriteLine("    fcon sync                          push to all known machines (except self)");
             Console.WriteLine("    fcon sync mks68 xeon home-pc       push to listed names");
             Console.WriteLine("    fcon sync --dry-run                show what would be pushed");
+            Console.WriteLine("    fcon sync --no-shares              push only pcs.csv (skip shares.csv)");
             Console.WriteLine();
             Console.WriteLine("  Uses ssh/scp (OpenSSH). For each target:");
             Console.WriteLine("    - creates %LOCALAPPDATA%\\fleet-connect if missing");
-            Console.WriteLine("    - tries scp, falls back to \"more\" pipe for hosts without sftp");
+            Console.WriteLine("    - tries \"more\" pipe, falls back to scp when available");
+            Console.WriteLine("    - also pushes shares.csv if it exists locally (contains no passwords)");
             Console.WriteLine("  SshAlias from the list is used when present, otherwise User@Host.");
             Console.WriteLine();
             return ExitCodes.Ok;
@@ -51,11 +53,14 @@ static class CmdSyncImport
         }
 
         bool dryRun = false;
+        bool noShares = false;
         var wants = new List<string>();
         foreach (string a in syncArgs)
         {
             if (a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase))
                 dryRun = true;
+            else if (a.Equals("--no-shares", StringComparison.OrdinalIgnoreCase))
+                noShares = true;
             else
                 wants.Add(a);
         }
@@ -134,9 +139,17 @@ static class CmdSyncImport
             return ExitCodes.Error;
         }
 
+        string sharesPath = ShareStore.GetSharesPath();
+        bool syncShares = !noShares && File.Exists(sharesPath);
+
         Console.WriteLine();
         int lineCount = File.ReadAllLines(localPath).Length;
         Render.Note("Local: " + localPath + " (" + lineCount + " lines)");
+        if (syncShares)
+        {
+            int shareLines = File.ReadAllLines(sharesPath).Length;
+            Render.Note("Shares: " + sharesPath + " (" + shareLines + " lines)");
+        }
         if (dryRun)
             Render.Paint("  Dry run - no files will be written", ConsoleColor.Yellow);
         Console.WriteLine();
@@ -149,7 +162,7 @@ static class CmdSyncImport
             {
                 Render.Paint("  !! " + pc.Name + ": ssh alias '" + pc.SshAlias + "' is not in ~/.ssh/config here;",
                     ConsoleColor.Yellow);
-                Render.Paint("     sync copies only pcs.csv, run setup-client for this alias first.",
+                Render.Paint("     sync copies only CSV files, run setup-client for this alias first.",
                     ConsoleColor.Yellow);
             }
             string sshTarget = pc.SshAlias != "" ? pc.SshAlias
@@ -160,7 +173,7 @@ static class CmdSyncImport
             Console.Write("  -> " + pc.Name + " (" + sshTarget + ") ...");
             if (dryRun)
             {
-                Render.Paint(" dry-run", ConsoleColor.DarkGray);
+                Render.Paint(syncShares ? " dry-run (pcs.csv + shares.csv)" : " dry-run", ConsoleColor.DarkGray);
                 okCount++;
                 continue;
             }
@@ -173,52 +186,31 @@ static class CmdSyncImport
             }
             catch { }
 
-            bool pushed = false;
+            string remoteUser = pc.User != "" ? pc.User : "local";
+            bool pushed = PushRemoteFile(ssh, scp, sshTarget, portSsh, portScp, remoteUser,
+                localPath, "pcs.csv", "Name.*Host", out bool verifyOk);
 
-            // 2) push via 'more' pipe - works on all Windows OpenSSH hosts,
-            //    even when sftp is disabled.
-            try
+            bool sharesOk = true;
+            bool sharesVerified = true;
+            if (pushed && syncShares)
             {
-                if (PipeFileToSsh(ssh, portSsh + Quote(sshTarget) + " " +
-                        Quote("more > \"%LOCALAPPDATA%\\fleet-connect\\pcs.csv\""), localPath))
-                    pushed = true;
-            }
-            catch { }
-
-            // 3) fallback to scp if the pipe failed and scp is available.
-            // NOTE: the remote home is derived from the list's User; the PS
-            // version hardcoded the author's own profile dir here.
-            if (!pushed && scp != null)
-            {
-                string remoteUser = pc.User != "" ? pc.User : "local";
-                string dest = sshTarget + ":C:/Users/" + remoteUser + "/AppData/Local/fleet-connect/pcs.csv";
-                try
-                {
-                    var scpRun = Util.RunCapture(scp, "-o StrictHostKeyChecking=accept-new " +
-                        portScp + Quote(localPath) + " " + dest);
-                    if (scpRun.ExitCode == 0)
-                        pushed = true;
-                }
-                catch { }
+                sharesOk = PushRemoteFile(ssh, scp, sshTarget, portSsh, portScp, remoteUser,
+                    sharesPath, "shares.csv", "Name.*Server", out sharesVerified);
             }
 
-            if (pushed)
+            if (pushed && sharesOk)
             {
-                bool verifyOk = false;
-                try
-                {
-                    var head = Util.RunCapture(ssh, portSsh + Quote(sshTarget) + " " +
-                        Quote("type \"%LOCALAPPDATA%\\fleet-connect\\pcs.csv\""));
-                    string first = (head.StdOut ?? "").Split('\n')[0];
-                    if (Regex.IsMatch(first, "Name.*Host"))
-                        verifyOk = true;
-                }
-                catch { }
-                if (verifyOk)
-                    Render.Paint(" ok", ConsoleColor.Green);
+                string suffix = syncShares ? " (pcs + shares)" : "";
+                if (verifyOk && sharesVerified)
+                    Render.Paint(" ok" + suffix, ConsoleColor.Green);
                 else
-                    Render.Paint(" ok (unverified)", ConsoleColor.Yellow);
+                    Render.Paint(" ok" + suffix + " (unverified)", ConsoleColor.Yellow);
                 okCount++;
+            }
+            else if (pushed && !sharesOk)
+            {
+                Render.Paint(" partial (pcs.csv ok, shares.csv failed)", ConsoleColor.Red);
+                failed++;
             }
             else
             {
@@ -307,23 +299,47 @@ static class CmdSyncImport
         }
         catch { }
 
+        string remoteUser = pc.User != "" ? pc.User : "local";
+        bool pushed = PushRemoteFile(ssh, scp, sshTarget, portSsh, portScp, remoteUser,
+            localPath, "pcs.csv", "Name.*Host", out bool pcsVerified);
+        if (!pushed)
+            return false;
+
+        string sharesPath = ShareStore.GetSharesPath();
+        bool sharesVerified = true;
+        if (File.Exists(sharesPath))
+        {
+            if (!PushRemoteFile(ssh, scp, sshTarget, portSsh, portScp, remoteUser,
+                    sharesPath, "shares.csv", "Name.*Server", out sharesVerified))
+                return false;
+        }
+
+        verified = pcsVerified && sharesVerified;
+        return true;
+    }
+
+    static bool PushRemoteFile(string ssh, string scp, string sshTarget,
+                               string portSsh, string portScp, string remoteUser,
+                               string localPath, string remoteFileName,
+                               string verifyHeaderPattern, out bool verified)
+    {
+        verified = false;
         bool pushed = false;
 
-        // 2) push via 'more' pipe - works on all Windows OpenSSH hosts,
+        // 1) push via 'more' pipe - works on all Windows OpenSSH hosts,
         //    even when sftp is disabled.
         try
         {
             if (PipeFileToSsh(ssh, portSsh + Quote(sshTarget) + " " +
-                    Quote("more > \"%LOCALAPPDATA%\\fleet-connect\\pcs.csv\""), localPath))
+                    Quote("more > \"%LOCALAPPDATA%\\fleet-connect\\" + remoteFileName + "\""), localPath))
                 pushed = true;
         }
         catch { }
 
-        // 3) fallback to scp if the pipe failed and scp is available.
+        // 2) fallback to scp if the pipe failed and scp is available.
         if (!pushed && scp != null)
         {
-            string remoteUser = pc.User != "" ? pc.User : "local";
-            string dest = sshTarget + ":C:/Users/" + remoteUser + "/AppData/Local/fleet-connect/pcs.csv";
+            string dest = sshTarget + ":C:/Users/" + remoteUser + "/AppData/Local/fleet-connect/" + remoteFileName;
             try
             {
                 var scpRun = Util.RunCapture(scp, "-o StrictHostKeyChecking=accept-new " +
@@ -340,9 +356,9 @@ static class CmdSyncImport
         try
         {
             var head = Util.RunCapture(ssh, portSsh + Quote(sshTarget) + " " +
-                Quote("type \"%LOCALAPPDATA%\\fleet-connect\\pcs.csv\""));
+                Quote("type \"%LOCALAPPDATA%\\fleet-connect\\" + remoteFileName + "\""));
             string first = (head.StdOut ?? "").Split('\n')[0];
-            if (Regex.IsMatch(first, "Name.*Host"))
+            if (Regex.IsMatch(first, verifyHeaderPattern))
                 verified = true;
         }
         catch { }

@@ -99,14 +99,14 @@ static class CsvStore
         return path;
     }
 
-    static string Field(Dictionary<string, string> row, string name)
+    internal static string Field(Dictionary<string, string> row, string name)
     {
         if (row.TryGetValue(name, out string value) && value != null)
             return value.Trim();
         return "";
     }
 
-    static List<Dictionary<string, string>> ParseFile(string path)
+    internal static List<Dictionary<string, string>> ParseFile(string path)
     {
         string text = File.ReadAllText(path);
         var rows = new List<Dictionary<string, string>>();
@@ -192,7 +192,7 @@ static class CsvStore
         return rows;
     }
 
-    static string Escape(string value)
+    internal static string Escape(string value)
     {
         if (value == null)
             return "";

@@ -57,6 +57,36 @@ Assert ($r5.Output -match 'test1') "sync dry-run mentions test1"
 # Test 6: sync warns about aliases missing from the local ssh config
 Assert ($r5.Output -match 'not in ~/.ssh/config|alias') "sync warns about local alias coverage"
 
+# Test 7: shares help, add, duplicate rejection, list, path, sync integration, rm
+$r7 = Run @('shares','--help')
+Assert ($r7.ExitCode -eq 0) "shares --help exits 0 (got $($r7.ExitCode))"
+Assert ($r7.Output -match 'fcon shares') "shares help prints usage"
+
+$r8 = Run @('shares','add','media','test1','Media','M:','ro','--user','smbuser')
+Assert ($r8.ExitCode -eq 0) "shares add exits 0 (got $($r8.ExitCode)) $($r8.Output)"
+$sharesCsv = Join-Path $tmp "shares.csv"
+Assert (Test-Path -LiteralPath $sharesCsv) "shares.csv created next to pcs.csv"
+Assert ((Get-Content $sharesCsv -Raw) -match 'media,test1,Media,M:,smbuser,RO') "shares.csv contains media row"
+
+$r9 = Run @('shares','add','media','test1','Media')
+Assert ($r9.ExitCode -eq 1) "duplicate shares add exits 1 (got $($r9.ExitCode))"
+
+$r10 = Run @('shares','list')
+Assert ($r10.ExitCode -eq 0) "shares list exits 0 (got $($r10.ExitCode))"
+Assert ($r10.Output -match 'media' -and $r10.Output -match '10\.0\.0\.5') "shares list resolves server alias from pcs.csv"
+
+$r11 = Run @('shares','path')
+Assert ($r11.ExitCode -eq 0 -and $r11.Output -match 'shares\.csv') "shares path prints shares.csv"
+
+$r12 = Run @('sync','--dry-run')
+Assert ($r12.ExitCode -eq 0 -and $r12.Output -match 'shares\.csv') "sync --dry-run includes shares.csv when present"
+
+$r13 = Run @('sync','--dry-run','--no-shares')
+Assert ($r13.ExitCode -eq 0 -and -not ($r13.Output -match 'shares\.csv')) "sync --dry-run --no-shares skips shares.csv"
+
+$r14 = Run @('shares','rm','media')
+Assert ($r14.ExitCode -eq 0) "shares rm exits 0 (got $($r14.ExitCode))"
+
 Remove-Item -Recurse -Force $tmp
 
 if ($failed -gt 0) { Write-Host "`n$failed test(s) failed" -ForegroundColor Red; exit 1 }

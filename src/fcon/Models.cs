@@ -22,6 +22,46 @@ sealed class PcModel
     public string Online = "";
 }
 
+enum ShareMode
+{
+    Ro,
+    Rw,
+}
+
+sealed class ShareModel
+{
+    public string Name = "";
+    public string Server = "";
+    public string Share = "";
+    public string Drive = "";
+    public string User = "";
+    public ShareMode Mode = ShareMode.Ro;
+    public string Note = "";
+}
+
+static class ShareModes
+{
+    public static ShareMode Parse(string text, ShareMode @default = ShareMode.Ro)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return @default;
+        string t = text.Trim();
+        if (Regex.IsMatch(t, @"^(?i)(ro|read|readonly|read-only|r)$"))
+            return ShareMode.Ro;
+        if (Regex.IsMatch(t, @"^(?i)(rw|write|change|readwrite|read-write|w)$"))
+            return ShareMode.Rw;
+        throw new Exception("Unknown share mode '" + text + "'. Use ro or rw.");
+    }
+
+    public static string ToName(ShareMode m) => m == ShareMode.Rw ? "rw" : "ro";
+    public static string ToCsv(ShareMode m) => m == ShareMode.Rw ? "RW" : "RO";
+
+    public static bool LooksLikeMode(string text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        (Regex.IsMatch(text.Trim(), @"^(?i)(ro|read|readonly|read-only)$") ||
+         Regex.IsMatch(text.Trim(), @"^(?i)(rw|write|readwrite|read-write)$"));
+}
+
 static class Protocols
 {
     public static PcProtocol Parse(string text, PcProtocol @default = PcProtocol.Rdp)

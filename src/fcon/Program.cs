@@ -40,8 +40,8 @@ static class Program
             NoStatusSwitch = noStatus;
             Tailnet.NoStatus = noStatus;
 
-            bool subHasHelp = positional.Count == 1 &&
-                Regex.IsMatch(positional[0], "^(?i)(add|sync|setup|update)$");
+            bool subHasHelp = positional.Count >= 1 &&
+                Regex.IsMatch(positional[0], "^(?i)(add|sync|setup|update|shares?)$");
             if (help && subHasHelp)
                 positional.Add("--help");
             else if (help && positional.Count <= 1)
@@ -106,6 +106,14 @@ static class Program
                     updArgs.Add(via);
                 updArgs.AddRange(extra);
                 return CmdSetupUpdate.InvokeUpdate(updArgs);
+            }
+            if (Regex.IsMatch(name, "^(?i)shares?$"))
+            {
+                var shareArgs = new List<string>();
+                if (via != null)
+                    shareArgs.Add(via);
+                shareArgs.AddRange(extra);
+                return CmdShares.InvokeShares(shareArgs);
             }
             if (Regex.IsMatch(name, "^(?i)edit$"))
                 return CmdMisc.InvokeEdit();
