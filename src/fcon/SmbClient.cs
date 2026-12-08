@@ -2,8 +2,10 @@
 // and `cmdkey` parsing, automatic error-1219 session reset, busy drive-letter
 // fallback, and Windows Credential Manager integration. Passwords are NEVER
 // written to CSV or printed to stdout/stderr.
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -102,6 +104,29 @@ static class SmbClient
 
     // ------------------------------------------------------------------ tools
 
+    [DllImport("kernel32.dll")]
+    static extern uint GetOEMCP();
+
+    // Native Windows networking tools (net.exe, cmdkey.exe) emit localized text in the
+    // system OEM code page (e.g. CP866 on Russian Windows) when redirected to a pipe.
+    internal static Encoding GetToolOutputEncoding()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            int codePage = (int)GetOEMCP();
+            if (codePage <= 0)
+                codePage = CultureInfo.InstalledUICulture.TextInfo.OEMCodePage;
+            return codePage > 0 ? Encoding.GetEncoding(codePage) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     static Captured RunTool(string exeName, IReadOnlyList<string> argv)
     {
         if (RunToolOverride != null)
@@ -120,7 +145,7 @@ static class SmbClient
         }
         if (exe == null)
             return new Captured { ExitCode = -1, StdErr = exeName + " not found on PATH." };
-        return Util.RunCaptureArgs(exe, argv, closeStdin: true);
+        return Util.RunCaptureArgs(exe, argv, closeStdin: true, outputEncoding: GetToolOutputEncoding());
     }
 
     // ------------------------------------------------------------------ port 445
@@ -813,23 +838,23 @@ static class SmbClient
             }
         }
 
-        if (effectiveUser != "" && password != null && !opts.NoSave)
+        Captured MountWithReset(string activePassword, bool useSavedCred)
         {
-            if (SaveCredential(resolvedHost, effectiveUser, password))
-                result.SavedCredential = true;
+            Captured attempt = InvokeNetUseMount(chosenDrive, unc, effectiveUser, activePassword, useSavedCred, persistFlag);
+            // Handle Windows error 1219 (conflicting credentials/sessions on same server).
+            if (IsError1219(attempt))
+            {
+                var cleared = ResetServerSessions(resolvedHost, share.Server);
+                result.ResetError1219 = true;
+                result.Notes.Add("error 1219: reset session(s) on " + resolvedHost +
+                                 (cleared.Count > 0 ? " (" + string.Join(", ", cleared) + ")" : ""));
+                attempt = InvokeNetUseMount(chosenDrive, unc, effectiveUser, activePassword, useSavedCred, persistFlag);
+            }
+            return attempt;
         }
 
-        Captured run = InvokeNetUseMount(chosenDrive, unc, effectiveUser, password, usingSavedCmdkey, persistFlag);
-
-        // Handle Windows error 1219 (conflicting credentials/sessions on same server).
-        if (IsError1219(run))
-        {
-            var cleared = ResetServerSessions(resolvedHost, share.Server);
-            result.ResetError1219 = true;
-            result.Notes.Add("error 1219: reset session(s) on " + resolvedHost +
-                             (cleared.Count > 0 ? " (" + string.Join(", ", cleared) + ")" : ""));
-            run = InvokeNetUseMount(chosenDrive, unc, effectiveUser, password, usingSavedCmdkey, persistFlag);
-        }
+        bool replaceSavedCredential = false;
+        Captured run = MountWithReset(password, usingSavedCmdkey);
 
         // If saved cmdkey credential failed authentication, refresh it interactively.
         if (run.ExitCode != 0 && usingSavedCmdkey && IsAuthError(run))
@@ -838,27 +863,26 @@ static class SmbClient
             if (refreshed != null)
             {
                 password = refreshed;
-                usingSavedCmdkey = false;
-                if (!opts.NoSave)
-                {
-                    DeleteCredential(resolvedHost);
-                    if (SaveCredential(resolvedHost, effectiveUser, password))
-                        result.SavedCredential = true;
-                }
-                run = InvokeNetUseMount(chosenDrive, unc, effectiveUser, password, false, persistFlag);
-                if (IsError1219(run))
-                {
-                    ResetServerSessions(resolvedHost, share.Server);
-                    result.ResetError1219 = true;
-                    run = InvokeNetUseMount(chosenDrive, unc, effectiveUser, password, false, persistFlag);
-                }
+                replaceSavedCredential = true;
+                run = MountWithReset(password, false);
             }
         }
 
         if (run.ExitCode == 0)
         {
             if (effectiveUser != "" && password != null)
+            {
+                // Persist credential only after net use authenticates successfully so a
+                // wrong password never poisons Windows Credential Manager.
+                if (!opts.NoSave)
+                {
+                    if (replaceSavedCredential)
+                        DeleteCredential(resolvedHost);
+                    if (SaveCredential(resolvedHost, effectiveUser, password))
+                        result.SavedCredential = true;
+                }
                 ctx.SessionPasswords[credKey] = password;
+            }
             ctx.ClaimedDrives.Add(char.ToUpperInvariant(chosenDrive[0]));
             result.Success = true;
             result.Message = chosenDrive + " -> " + unc;

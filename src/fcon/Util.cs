@@ -1,5 +1,6 @@
 // Small process / environment helpers shared by the commands.
 using System.Diagnostics;
+using System.Text;
 
 namespace FleetConnect;
 
@@ -77,7 +78,8 @@ static class Util
     // Runs a program with structured arguments (no shell metacharacter
     // parsing for native executables) and optionally closes stdin immediately
     // so tools like net.exe cannot hang waiting for interactive prompts.
-    public static Captured RunCaptureArgs(string exe, IReadOnlyList<string> argv, bool closeStdin = true)
+    public static Captured RunCaptureArgs(
+        string exe, IReadOnlyList<string> argv, bool closeStdin = true, Encoding outputEncoding = null)
     {
         ProcessStartInfo psi;
         if (OperatingSystem.IsWindows() &&
@@ -97,6 +99,11 @@ static class Util
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
+        if (outputEncoding != null)
+        {
+            psi.StandardOutputEncoding = outputEncoding;
+            psi.StandardErrorEncoding = outputEncoding;
+        }
         psi.RedirectStandardInput = closeStdin;
         psi.CreateNoWindow = true;
         using var proc = Process.Start(psi);

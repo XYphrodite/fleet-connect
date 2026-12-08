@@ -881,6 +881,83 @@ static class LogicTests
             Check(umountCode == 0 && umountOut.Contains("unmounted") && savedCreds.Count == 0,
                 "shares unmount --all --forget unmounts shares and clears cmdkey");
 
+            // Verify Windows OEM encoding resolution and ensure failed auth never poisons cmdkey.
+            if (OperatingSystem.IsWindows())
+            {
+                System.Text.Encoding oemEnc = SmbClient.GetToolOutputEncoding();
+                Check(oemEnc != null && oemEnc.CodePage > 0, "windows OEM encoding resolved for SMB tools");
+            }
+
+            toolCalls.Clear();
+            SmbClient.PasswordPromptOverride = (u, h) => "WrongPass!99";
+            SmbClient.RunToolOverride = (exe, argv) =>
+            {
+                toolCalls.Add(exe + " " + string.Join(" ", argv));
+                if (exe == "cmdkey.exe")
+                {
+                    if (argv.Count == 1 && argv[0] == "/list")
+                    {
+                        string body = savedCreds.Contains("desktop-ib88isg.tail08a9a5.ts.net")
+                            ? "Currently stored credentials:\r\n\r\n" +
+                              "    Target: Domain:target=desktop-ib88isg.tail08a9a5.ts.net\r\n" +
+                              "    Type: Domain Password\r\n" +
+                              "    User: ts-share\r\n"
+                            : "";
+                        return new Captured { ExitCode = 0, StdOut = body };
+                    }
+                    if (argv.Count > 0 && argv[0].StartsWith("/add:"))
+                    {
+                        savedCreds.Add(argv[0].Substring(5));
+                        return new Captured { ExitCode = 0 };
+                    }
+                    if (argv.Count > 0 && argv[0].StartsWith("/delete:"))
+                    {
+                        savedCreds.Remove(argv[0].Substring(8));
+                        return new Captured { ExitCode = 0 };
+                    }
+                }
+                if (exe == "net.exe")
+                {
+                    if (argv.Count == 1 && argv[0] == "use")
+                        return new Captured { ExitCode = 0, StdOut = "" };
+                    if (argv.Count >= 3 && argv[0] == "use" && !argv.Contains("/delete"))
+                    {
+                        if (!argv.Contains("GoodPass!42"))
+                            return new Captured
+                            {
+                                ExitCode = 2,
+                                StdErr = "Системная ошибка 86.\r\nУказанный сетевой пароль задан неверно."
+                            };
+                        return new Captured { ExitCode = 0 };
+                    }
+                }
+                return new Captured { ExitCode = 0 };
+            };
+
+            string badAuthOut = CaptureOut(() => Program.Run(new[] { "shares", "mount", "media" }), out int badAuthCode);
+            Check(badAuthCode == 1 && savedCreds.Count == 0 && !badAuthOut.Contains("WrongPass!99"),
+                "failed auth (error 86) does not save invalid password to cmdkey");
+
+            savedCreds.Add("desktop-ib88isg.tail08a9a5.ts.net");
+            int refreshPrompts = 0;
+            SmbClient.PasswordPromptOverride = (u, h) =>
+            {
+                refreshPrompts++;
+                return refreshPrompts == 1 ? "WrongPass!99" : "GoodPass!42";
+            };
+            string failRefreshOut = CaptureOut(() => Program.Run(new[] { "shares", "mount", "media" }), out int failRefreshCode);
+            Check(failRefreshCode == 1 && refreshPrompts == 1 &&
+                  !toolCalls.Any(c => c.StartsWith("cmdkey.exe /add:")),
+                "stale cmdkey with wrong refreshed password does not overwrite cmdkey");
+
+            toolCalls.Clear();
+            string okRefreshOut = CaptureOut(() => Program.Run(new[] { "shares", "mount", "media" }), out int okRefreshCode);
+            Check(okRefreshCode == 0 && refreshPrompts == 2 &&
+                  savedCreds.Contains("desktop-ib88isg.tail08a9a5.ts.net") &&
+                  toolCalls.Any(c => c.StartsWith("cmdkey.exe /add:")) &&
+                  !okRefreshOut.Contains("GoodPass!42"),
+                "stale cmdkey with valid refreshed password updates cmdkey only after success");
+
             // Remove share.
             Check(Program.Run(new[] { "shares", "rm", "media" }) == 0 &&
                   ShareStore.ReadShareList().Count == 1,
