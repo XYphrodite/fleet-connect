@@ -2,6 +2,7 @@
 // and `cmdkey` parsing, automatic error-1219 session reset, busy drive-letter
 // fallback, and Windows Credential Manager integration. Passwords are NEVER
 // written to CSV or printed to stdout/stderr.
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -24,6 +25,20 @@ sealed class NetUseEntry
             string body = Remote.Substring(2);
             int sep = body.IndexOf('\\');
             return sep > 0 ? body.Substring(0, sep) : body;
+        }
+    }
+
+    public string Share
+    {
+        get
+        {
+            if (string.IsNullOrEmpty(Remote) || !Remote.StartsWith("\\\\"))
+                return "";
+            string body = Remote.Substring(2);
+            int sep = body.IndexOf('\\');
+            if (sep <= 0 || sep + 1 >= body.Length)
+                return "";
+            return body.Substring(sep + 1).TrimEnd('\\');
         }
     }
 }
@@ -299,23 +314,64 @@ static class SmbClient
         return Regex.IsMatch(t, @"^(?i)[oо][kк]$");
     }
 
+    internal static HashSet<string> BuildHostAliases(string resolvedHost, string aliasServer = null,
+                                                     bool includeDnsIps = false)
+    {
+        var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddHostAndShortLabel(string raw)
+        {
+            string h = ShareStore.NormalizeServer(raw);
+            if (h == "")
+                return;
+            hosts.Add(h);
+            // Match Windows NetBIOS short names (e.g. DESKTOP-IB88ISG for desktop-ib88isg.tail08a9a5.ts.net).
+            if (!IPAddress.TryParse(h, out _))
+            {
+                int dot = h.IndexOf('.');
+                if (dot > 0)
+                    hosts.Add(h.Substring(0, dot));
+            }
+        }
+
+        AddHostAndShortLabel(resolvedHost);
+        AddHostAndShortLabel(aliasServer);
+
+        if (includeDnsIps && RunToolOverride == null)
+        {
+            foreach (string h in hosts.ToList())
+            {
+                if (IPAddress.TryParse(h, out _))
+                    continue;
+                try
+                {
+                    foreach (var ip in Dns.GetHostAddresses(h))
+                        hosts.Add(ip.ToString());
+                }
+                catch { }
+            }
+        }
+        return hosts;
+    }
+
     public static NetUseEntry FindMappingForShare(IReadOnlyList<NetUseEntry> mappings,
                                                   string resolvedHost, string aliasServer,
                                                   string shareName)
     {
         if (mappings == null || mappings.Count == 0)
             return null;
-        string uncResolved = ShareStore.BuildUncPath(resolvedHost, shareName);
-        string uncAlias = string.IsNullOrWhiteSpace(aliasServer)
-            ? ""
-            : ShareStore.BuildUncPath(aliasServer, shareName);
+        string normShare = ShareStore.NormalizeShareName(shareName);
+        if (normShare == "")
+            return null;
+        var hostAliases = BuildHostAliases(resolvedHost, aliasServer);
+        if (hostAliases.Count == 0)
+            return null;
 
         // Prefer a mapped drive letter over a driveless UNC session.
         NetUseEntry drivelessHit = null;
         foreach (var e in mappings)
         {
-            bool match = string.Equals(e.Remote, uncResolved, StringComparison.OrdinalIgnoreCase) ||
-                         (uncAlias != "" && string.Equals(e.Remote, uncAlias, StringComparison.OrdinalIgnoreCase));
+            bool match = hostAliases.Contains(e.Host) &&
+                         string.Equals(e.Share, normShare, StringComparison.OrdinalIgnoreCase);
             if (!match)
                 continue;
             if (!string.IsNullOrEmpty(e.Drive))
@@ -551,11 +607,7 @@ static class SmbClient
     public static List<string> ResetServerSessions(string resolvedHost, string aliasServer = null)
     {
         var removed = new List<string>();
-        var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string h1 = ShareStore.NormalizeServer(resolvedHost);
-        string h2 = ShareStore.NormalizeServer(aliasServer);
-        if (h1 != "") hosts.Add(h1);
-        if (h2 != "") hosts.Add(h2);
+        var hosts = BuildHostAliases(resolvedHost, aliasServer, includeDnsIps: true);
 
         var active = GetActiveMappings();
         foreach (var m in active)

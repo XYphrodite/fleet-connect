@@ -739,6 +739,17 @@ static class LogicTests
 
         string pickedStrict = SmbClient.PickDriveLetter("M:", busy, strictDrive: true, out _, out string strictErr);
         Check(pickedStrict == null && strictErr.Contains("M:"), "PickDriveLetter fails on busy drive with --strict-drive");
+
+        var aliasMappings = SmbClient.ParseNetUseOutput(
+            "OK           Y:        \\\\DESKTOP-IB88ISG\\Repos   Microsoft Windows Network\r\n" +
+            "OK                     \\\\10.0.0.99\\Work          Microsoft Windows Network\r\n");
+        var shortHit = SmbClient.FindMappingForShare(aliasMappings, "desktop-ib88isg.tail08a9a5.ts.net", "xeon", "Repos");
+        Check(shortHit != null && shortHit.Drive == "Y:",
+            "FindMappingForShare matches short NetBIOS host for MagicDNS FQDN");
+        Check(SmbClient.FindMappingForShare(aliasMappings, "desktop-ib88isg.tail08a9a5.ts.net", "xeon", "Media") == null,
+            "FindMappingForShare does not match different share name on short host");
+        Check(SmbClient.BuildHostAliases("100.119.48.15", null).Count == 1,
+            "BuildHostAliases does not split dotted IPv4 address into octet label");
     }
 
     static void TestSmbMountAndUnmountFlows()
